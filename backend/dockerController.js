@@ -21,10 +21,20 @@ const DOCKERFILE_DIR = path.join(__dirname, '..');
 let isDockerAvailable = false;
 const activeSessionContainers = new Map();
 
+function isLocalExecutionMode() {
+  return process.env.EXECUTION_MODE === 'local' || process.env.SKIP_DOCKER === '1';
+}
+
 /**
  * Initialize Docker connectivity and ensure nexcode-env image is built
  */
 async function initDocker() {
+  if (isLocalExecutionMode()) {
+    isDockerAvailable = false;
+    console.log('[Docker] Skipped. Local compiler execution mode is active.');
+    return false;
+  }
+
   if (!docker) {
     isDockerAvailable = false;
     return false;
@@ -74,8 +84,8 @@ async function initDocker() {
  * Spawn an interactive terminal session inside nexcode-env container or fallback PTY
  */
 async function spawnContainerTerminal(sessionId, socket, sessionDir) {
-  // Try Docker container first if daemon is available
-  if (isDockerAvailable && docker) {
+  // Try Docker container first if daemon is available and local execution was not requested.
+  if (!isLocalExecutionMode() && isDockerAvailable && docker) {
     try {
       // Normalize path for Docker volume mounting
       let mountPath = sessionDir;
@@ -188,7 +198,7 @@ async function spawnContainerTerminal(sessionId, socket, sessionDir) {
     env: process.env
   });
 
-  console.log(`[PTY] Fallback PTY spawned for session ${sessionId} in ${sessionDir}`);
+  console.log(`[PTY] Local PTY spawned for session ${sessionId} in ${sessionDir}`);
 
   ptyProcess.onData((data) => {
     socket.emit('terminal-output', data);
@@ -246,6 +256,7 @@ async function cleanupSessionContainers(sessionId) {
 function getDockerStatus() {
   return {
     isDockerAvailable,
+    executionMode: isLocalExecutionMode() ? 'local' : 'docker',
     imageName: IMAGE_NAME,
     cpuLimit: '1.0 vCPU',
     memoryLimit: '256 MB',

@@ -4,11 +4,14 @@ FROM ubuntu:22.04
 # Prevent interactive prompts during installation
 ENV DEBIAN_FRONTEND=noninteractive
 
-# Update package list and install C compiler, Java JDK, and basic utilities
-RUN apt-get update && apt-get install -y \
+# Install every runtime supported by the isolated execution endpoint.
+RUN apt-get update && apt-get install -y --no-install-recommends \
     gcc \
-    default-jdk \
+    g++ \
+    default-jdk-headless \
+    python3 \
     curl \
+    ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 
 # Install Node.js for JavaScript support
