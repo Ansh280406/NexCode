@@ -1,0 +1,13 @@
+{
+  "containerOverrides": [
+    {
+      "name": "nexcode-runner",
+      "environment": [
+        {
+          "name": "EXECUTION_JOB_JSON",
+          "value": "{\"language\":\"python\",\"code\":\"print('FARGATE_OK')\",\"input\":\"\"}"
+        }
+      ]
+    }
+  ]
+}

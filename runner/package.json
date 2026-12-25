@@ -1,0 +1,11 @@
+{
+  "name": "nexcode-runner",
+  "private": true,
+  "version": "1.0.0",
+  "description": "Single-job execution worker for NexCode ECS/Fargate tasks",
+  "main": "runner.js",
+  "scripts": {
+    "start": "node runner.js",
+    "check": "node --check runner.js"
+  }
+}

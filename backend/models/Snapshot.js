@@ -14,6 +14,17 @@ const snapshotSchema = new mongoose.Schema(
       default: null,
       immutable: true
     },
+    workspaceId: {
+      type: mongoose.Schema.Types.ObjectId,
+      default: null,
+      immutable: true
+    },
+    version: {
+      type: Number,
+      min: 1,
+      validate: Number.isInteger,
+      immutable: true
+    },
     s3Key: {
       type: String,
       required: [true, 'S3 object key is required'],
@@ -26,8 +37,7 @@ const snapshotSchema = new mongoose.Schema(
       required: [true, 'Snapshot name is required'],
       trim: true,
       minlength: [1, 'Snapshot name is required'],
-      maxlength: [120, 'Snapshot name cannot exceed 120 characters'],
-      immutable: true
+      maxlength: [120, 'Snapshot name cannot exceed 120 characters']
     },
     timestamp: {
       type: Date,
@@ -63,6 +73,17 @@ const snapshotSchema = new mongoose.Schema(
 
 snapshotSchema.index({ s3Key: 1 }, { unique: true });
 snapshotSchema.index({ owner: 1, team: 1, timestamp: -1 });
+snapshotSchema.index(
+  { owner: 1, workspaceId: 1, version: 1 },
+  {
+    unique: true,
+    name: 'unique_personal_workspace_version',
+    partialFilterExpression: {
+      workspaceId: { $type: 'objectId' },
+      version: { $type: 'number' }
+    }
+  }
+);
 snapshotSchema.index({ team: 1, timestamp: -1 });
 snapshotSchema.index({ team: 1, checksum: 1 });
 snapshotSchema.index({ owner: 1, team: 1, checksum: 1 });

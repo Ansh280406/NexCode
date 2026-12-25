@@ -26,6 +26,30 @@ function normalizeSnapshotName(name) {
   return normalized;
 }
 
+function normalizeWorkspaceName(name) {
+  const normalized = typeof name === 'string' ? name.trim() : '';
+  if (!normalized || normalized.length > 80) {
+    throw new HttpError(
+      400,
+      'VALIDATION_ERROR',
+      'Workspace name must be between 1 and 80 characters'
+    );
+  }
+  if (
+    normalized === '.' ||
+    normalized === '..' ||
+    /[<>:"/\\|?*\u0000-\u001F]/.test(normalized) ||
+    /[. ]$/.test(normalized)
+  ) {
+    throw new HttpError(
+      400,
+      'VALIDATION_ERROR',
+      'Workspace name contains characters that cannot be used in a folder name'
+    );
+  }
+  return normalized;
+}
+
 function createOwnedSession(userId) {
   const sessionId = `${userId}_${crypto.randomUUID()}`;
   const folderPath = sessionManager.getSessionDir(sessionId);
@@ -49,7 +73,41 @@ function toPublicSnapshot(snapshot) {
     ? snapshot.toObject()
     : { ...snapshot };
   delete result.s3Key;
+  if (!result.team) {
+    result.workspaceId ||= result._id;
+    result.version ||= 1;
+  }
   return result;
+}
+
+function personalWorkspaceFilter(owner, workspaceId) {
+  return {
+    owner,
+    team: null,
+    $or: [
+      { workspaceId },
+      { _id: workspaceId, workspaceId: null }
+    ]
+  };
+}
+
+async function resolvePersonalWorkspace(owner, workspaceId) {
+  assertObjectId(workspaceId, 'Workspace ID');
+  const anchor = await Snapshot.findOne({
+    owner,
+    team: null,
+    $or: [{ _id: workspaceId }, { workspaceId }]
+  });
+  if (!anchor) {
+    throw new HttpError(404, 'WORKSPACE_NOT_FOUND', 'Workspace not found');
+  }
+
+  const canonicalId = anchor.workspaceId || anchor._id;
+  return {
+    anchor,
+    canonicalId,
+    filter: personalWorkspaceFilter(owner, canonicalId)
+  };
 }
 
 async function requireTeamMembership(teamId, userId) {
@@ -85,7 +143,15 @@ async function getAuthorizedSnapshot(snapshotId, userId) {
   return snapshot;
 }
 
-async function persistSnapshot({ owner, team, name, sessionId, folderPath }) {
+async function persistSnapshot({
+  owner,
+  team,
+  name,
+  sessionId,
+  folderPath,
+  workspaceId,
+  version = 1
+}) {
   const contentChecksum = await s3ArchiveService.calculateWorkspaceContentHash(folderPath);
 
   if (team) {
@@ -93,14 +159,22 @@ async function persistSnapshot({ owner, team, name, sessionId, folderPath }) {
     if (existing) {
       throw new HttpError(409, 'CODE_ALREADY_SAVED', 'Code already saved to team');
     }
-  } else {
-    const existing = await Snapshot.findOne({ owner, team: null, checksum: contentChecksum });
+  } else if (workspaceId) {
+    const existing = await Snapshot.findOne({
+      ...personalWorkspaceFilter(owner, workspaceId),
+      checksum: contentChecksum
+    });
     if (existing) {
-      throw new HttpError(409, 'CODE_ALREADY_SAVED', 'Code already saved to cloud');
+      throw new HttpError(
+        409,
+        'WORKSPACE_VERSION_UNCHANGED',
+        'This workspace version has already been saved'
+      );
     }
   }
 
   const snapshotId = new mongoose.Types.ObjectId();
+  const resolvedWorkspaceId = team ? null : (workspaceId || snapshotId);
   const scope = team ? `teams/${team}` : `users/${owner}`;
   const s3Key = `snapshots/${scope}/${snapshotId}.zip`;
   let shouldRollback = true;
@@ -120,6 +194,8 @@ async function persistSnapshot({ owner, team, name, sessionId, folderPath }) {
       _id: snapshotId,
       owner,
       team: team || null,
+      workspaceId: resolvedWorkspaceId,
+      version: team ? undefined : version,
       s3Key,
       name,
       ...archiveMetadata
@@ -144,7 +220,7 @@ async function persistSnapshot({ owner, team, name, sessionId, folderPath }) {
 
 async function getMainDashboard(req, res, next) {
   try {
-    const [personalSnapshots, teams] = await Promise.all([
+    const [personalVersions, teams] = await Promise.all([
       Snapshot.find({ owner: req.user._id, team: null })
         .select('-s3Key')
         .sort({ timestamp: -1 })
@@ -155,7 +231,32 @@ async function getMainDashboard(req, res, next) {
         .lean()
     ]);
 
-    return res.status(200).json({ personalSnapshots, teams });
+    const workspaceMap = new Map();
+    for (const version of personalVersions) {
+      const workspaceId = (version.workspaceId || version._id).toString();
+      const current = workspaceMap.get(workspaceId);
+      if (!current) {
+        workspaceMap.set(workspaceId, {
+          ...toPublicSnapshot(version),
+          workspaceId,
+          versionCount: 1
+        });
+      } else {
+        current.versionCount += 1;
+      }
+    }
+    const personalSnapshots = Array.from(workspaceMap.values());
+
+    const currentUserId = req.user._id.toString();
+    const dashboardTeams = teams.map((team) => ({
+      ...team,
+      isOwner: team.owner.toString() === currentUserId
+    }));
+
+    return res.status(200).json({
+      personalSnapshots,
+      teams: dashboardTeams
+    });
   } catch (error) {
     return next(error);
   }
@@ -163,8 +264,16 @@ async function getMainDashboard(req, res, next) {
 
 async function createWorkspaceSession(req, res, next) {
   try {
+    const workspaceName = normalizeWorkspaceName(req.body?.name);
     const { sessionId } = createOwnedSession(req.user._id.toString());
-    return res.status(201).json({ sessionId, tree: [] });
+    sessionManager.createFolder(sessionId, workspaceName);
+    const tree = sessionManager.getDirectoryTree(sessionId);
+    return res.status(201).json({
+      sessionId,
+      workspaceName,
+      rootPath: workspaceName,
+      tree
+    });
   } catch (error) {
     return next(error);
   }
@@ -172,16 +281,42 @@ async function createWorkspaceSession(req, res, next) {
 
 async function savePersonalSnapshot(req, res, next) {
   try {
-    const name = normalizeSnapshotName(req.body?.name);
+    const name = normalizeWorkspaceName(req.body?.name);
     const sessionId = sessionManager.sanitizeSessionId(req.body?.sessionId);
     const folderPath = getOwnedSessionDirectory(req.user._id, sessionId);
+    let workspaceId;
+    let version = 1;
+
+    if (req.body?.workspaceId) {
+      const workspace = await resolvePersonalWorkspace(
+        req.user._id,
+        req.body.workspaceId
+      );
+      workspaceId = workspace.canonicalId;
+      const latestVersion = await Snapshot.findOne(workspace.filter)
+        .sort({ version: -1, timestamp: -1 })
+        .select('version')
+        .lean();
+      version = (latestVersion?.version || 1) + 1;
+    }
+
     const snapshot = await persistSnapshot({
       owner: req.user._id,
       team: null,
       name,
       sessionId,
-      folderPath
+      folderPath,
+      workspaceId,
+      version
     });
+
+    if (workspaceId) {
+      await Snapshot.updateMany(
+        personalWorkspaceFilter(req.user._id, workspaceId),
+        { $set: { name } },
+        { runValidators: true }
+      );
+    }
 
     return res.status(201).json({ snapshot: toPublicSnapshot(snapshot) });
   } catch (error) {
@@ -204,6 +339,125 @@ async function saveTeamSnapshot(req, res, next) {
     });
 
     return res.status(201).json({ snapshot: toPublicSnapshot(snapshot) });
+  } catch (error) {
+    return next(error);
+  }
+}
+
+async function getWorkspaceVersions(req, res, next) {
+  try {
+    const workspace = await resolvePersonalWorkspace(
+      req.user._id,
+      req.params.workspaceId
+    );
+    const versions = await Snapshot.find(workspace.filter)
+      .select('-s3Key')
+      .sort({ version: -1, timestamp: -1 })
+      .lean();
+
+    return res.status(200).json({
+      workspaceId: workspace.canonicalId,
+      versions: versions.map(toPublicSnapshot)
+    });
+  } catch (error) {
+    return next(error);
+  }
+}
+
+async function renamePersonalWorkspace(req, res, next) {
+  try {
+    const name = normalizeWorkspaceName(req.body?.name);
+    const workspace = await resolvePersonalWorkspace(
+      req.user._id,
+      req.params.workspaceId
+    );
+    await Snapshot.updateMany(
+      workspace.filter,
+      { $set: { name } },
+      { runValidators: true }
+    );
+
+    return res.status(200).json({
+      message: 'Workspace renamed',
+      name,
+      workspaceId: workspace.canonicalId
+    });
+  } catch (error) {
+    return next(error);
+  }
+}
+
+async function restoreWorkspaceVersion(req, res, next) {
+  let destinationKey;
+  let shouldRollback = false;
+  try {
+    assertObjectId(req.params.snapshotId, 'Version ID');
+    const workspace = await resolvePersonalWorkspace(
+      req.user._id,
+      req.params.workspaceId
+    );
+    const source = await Snapshot.findOne({
+      ...workspace.filter,
+      _id: req.params.snapshotId
+    });
+    if (!source) {
+      throw new HttpError(404, 'VERSION_NOT_FOUND', 'Workspace version not found');
+    }
+
+    const latest = await Snapshot.findOne(workspace.filter)
+      .sort({ version: -1, timestamp: -1 });
+    const snapshotId = new mongoose.Types.ObjectId();
+    destinationKey = `snapshots/users/${req.user._id}/${snapshotId}.zip`;
+    await s3ArchiveService.copyArchive(source.s3Key, destinationKey);
+    shouldRollback = true;
+
+    const restored = await Snapshot.create({
+      _id: snapshotId,
+      owner: req.user._id,
+      team: null,
+      workspaceId: workspace.canonicalId,
+      version: (latest?.version || 1) + 1,
+      s3Key: destinationKey,
+      name: latest?.name || source.name,
+      archiveSize: source.archiveSize,
+      fileCount: source.fileCount,
+      checksum: source.checksum
+    });
+    await restored.populate('owner', '_id email displayName');
+    shouldRollback = false;
+
+    return res.status(201).json({ snapshot: toPublicSnapshot(restored) });
+  } catch (error) {
+    if (destinationKey && shouldRollback) {
+      try {
+        await s3ArchiveService.deleteArchive(destinationKey);
+      } catch (rollbackError) {
+        console.error(
+          `[Snapshot] Failed to roll back restored archive ${destinationKey}:`,
+          rollbackError.message
+        );
+      }
+    }
+    return next(error);
+  }
+}
+
+async function deletePersonalSnapshot(req, res, next) {
+  try {
+    const workspace = await resolvePersonalWorkspace(
+      req.user._id,
+      req.params.snapshotId
+    );
+    const versions = await Snapshot.find(workspace.filter).select('s3Key');
+    for (const version of versions) {
+      await s3ArchiveService.deleteArchive(version.s3Key);
+    }
+    await Snapshot.deleteMany(workspace.filter);
+
+    return res.status(200).json({
+      message: 'Workspace deleted',
+      workspaceId: workspace.canonicalId
+    });
   } catch (error) {
     return next(error);
   }
@@ -299,11 +553,15 @@ async function openSnapshot(req, res, next) {
 
 module.exports = {
   createWorkspaceSession,
+  deletePersonalSnapshot,
   downloadSnapshot,
   getMainDashboard,
   getSnapshotFile,
   getSnapshotTree,
+  getWorkspaceVersions,
   openSnapshot,
+  renamePersonalWorkspace,
+  restoreWorkspaceVersion,
   savePersonalSnapshot,
   saveTeamSnapshot
 };

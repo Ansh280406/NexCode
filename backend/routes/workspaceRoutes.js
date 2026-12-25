@@ -9,6 +9,22 @@ router.use(authenticate);
 router.get('/dashboard', workspaceController.getMainDashboard);
 router.post('/sessions', workspaceController.createWorkspaceSession);
 router.post('/snapshots/personal', workspaceController.savePersonalSnapshot);
+router.get(
+  '/workspaces/:workspaceId/versions',
+  workspaceController.getWorkspaceVersions
+);
+router.patch(
+  '/workspaces/:workspaceId',
+  workspaceController.renamePersonalWorkspace
+);
+router.post(
+  '/workspaces/:workspaceId/versions/:snapshotId/restore',
+  workspaceController.restoreWorkspaceVersion
+);
+router.delete(
+  '/snapshots/:snapshotId',
+  workspaceController.deletePersonalSnapshot
+);
 router.post(
   '/teams/:teamId/snapshots',
   workspaceController.saveTeamSnapshot

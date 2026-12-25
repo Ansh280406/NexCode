@@ -1,7 +1,7 @@
 const {
   ExecutionServiceError,
   executeCode
-} = require('../services/dockerService');
+} = require('../services/executionService');
 
 async function execute(req, res, next) {
   const { language, code, input } = req.body || {};
@@ -12,6 +12,7 @@ async function execute(req, res, next) {
   } catch (error) {
     if (error instanceof ExecutionServiceError) {
       return res.status(error.statusCode).json({
+        code: error.code,
         output: '',
         error: error.message,
         exitCode: null,

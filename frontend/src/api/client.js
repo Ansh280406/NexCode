@@ -20,7 +20,12 @@ api.interceptors.response.use(
 );
 
 export function getApiError(error, fallback = 'Something went wrong') {
-  return error.response?.data?.error?.message || error.message || fallback;
+  const apiError = error.response?.data?.error;
+  return (
+    (typeof apiError === 'string' ? apiError : apiError?.message) ||
+    error.message ||
+    fallback
+  );
 }
 
 export default api;

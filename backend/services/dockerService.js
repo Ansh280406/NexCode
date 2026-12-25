@@ -1,7 +1,6 @@
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
-const { spawn } = require('child_process');
 const Docker = require('dockerode');
 
 const EXECUTION_TIMEOUT_MS = 10000;
@@ -97,53 +96,26 @@ function getExecutionPlan(language, code) {
   if (language === 'c') {
     return {
       fileName: 'main.c',
-      dockerBash: 'gcc -O2 -pipe main.c -o /workspace/program && /workspace/program < /workspace/input.txt',
-      localCompile: {
-        command: process.env.EXECUTION_C_COMPILER || 'gcc',
-        args: (out) => ['main.c', '-O2', '-pipe', '-o', out]
-      },
-      localRun: (out) => ({ command: out, args: [] })
+      dockerBash: 'gcc -O2 -pipe main.c -o /workspace/program && /workspace/program < /workspace/input.txt'
     };
   }
   if (language === 'cpp') {
     return {
       fileName: 'main.cpp',
-      dockerBash: 'g++ -std=c++20 -O2 -pipe main.cpp -o /workspace/program && /workspace/program < /workspace/input.txt',
-      localCompile: {
-        command: process.env.EXECUTION_CPP_COMPILER || 'g++',
-        args: (out) => ['main.cpp', '-std=c++20', '-O2', '-pipe', '-o', out]
-      },
-      localRun: (out) => ({ command: out, args: [] })
+      dockerBash: 'g++ -std=c++20 -O2 -pipe main.cpp -o /workspace/program && /workspace/program < /workspace/input.txt'
     };
   }
   if (language === 'java') {
     const { className, qualifiedClassName } = getJavaSourceDetails(code);
     return {
       fileName: `${className}.java`,
-      dockerBash: `javac -encoding UTF-8 -d /workspace ${className}.java && java -cp /workspace ${qualifiedClassName} < /workspace/input.txt`,
-      localCompile: {
-        command: process.env.EXECUTION_JAVA_COMPILER || 'javac',
-        args: (outDir) => ['-encoding', 'UTF-8', '-d', outDir, `${className}.java`]
-      },
-      localRun: (outDir) => ({
-        command: process.env.EXECUTION_JAVA_BINARY || 'java',
-        args: ['-cp', outDir, qualifiedClassName]
-      })
+      dockerBash: `javac -encoding UTF-8 -d /workspace ${className}.java && java -cp /workspace ${qualifiedClassName} < /workspace/input.txt`
     };
   }
   return {
     fileName: 'main.py',
-    dockerBash: 'python3 -I -B /workspace/main.py < /workspace/input.txt',
-    localCompile: null,
-    localRun: () => ({
-      command: process.env.EXECUTION_PYTHON_BINARY || (process.platform === 'win32' ? 'python' : 'python3'),
-      args: ['-I', '-B', 'main.py']
-    })
+    dockerBash: 'python3 -I -B /workspace/main.py < /workspace/input.txt'
   };
-}
-
-function isDockerMode() {
-  return process.env.EXECUTION_MODE !== 'local' && process.env.SKIP_DOCKER !== '1' && docker !== null;
 }
 
 function elapsedMilliseconds(startedAt) {
@@ -174,8 +146,12 @@ async function runDockerExecution({ temporaryDirectory, bashScript, startedAt })
       HostConfig: {
         Binds: [`${bindPath}:/workspace`],
         Memory: 268435456, // 256MB RAM
+        MemorySwap: 268435456,
         NanoCpus: 1000000000, // 1.0 CPU
-        NetworkMode: 'none' // Sandbox isolation
+        NetworkMode: 'none',
+        PidsLimit: 128,
+        CapDrop: ['ALL'],
+        SecurityOpt: ['no-new-privileges:true']
       }
     });
 
@@ -231,177 +207,30 @@ async function runDockerExecution({ temporaryDirectory, bashScript, startedAt })
     }
 
     return {
+      code: timedOut
+        ? 'EXECUTION_TIMEOUT'
+        : outputExceeded
+          ? 'OUTPUT_LIMIT_EXCEEDED'
+          : exitCode === 0
+            ? 'EXECUTION_COMPLETED'
+            : 'EXECUTION_FAILED',
       output: stdout,
       error: stderr,
       exitCode,
       executionTime: elapsedMilliseconds(startedAt)
     };
   } catch (err) {
-    console.warn('[DockerExecution] Failed, attempting fallback if applicable:', err.message);
+    console.warn('[DockerExecution] Container execution failed:', err.message);
     throw err;
   } finally {
     if (container) {
       try {
         await container.remove({ force: true }).catch(() => {});
-      } catch (e) {
-        // ignore
+      } catch {
+        // Best-effort cleanup; the container may already be gone.
       }
     }
   }
-}
-
-/**
- * Fallback local execution when Docker is offline
- */
-function getRestrictedEnvironment(temporaryDirectory) {
-  const environment = {
-    HOME: temporaryDirectory,
-    LANG: process.env.LANG || 'C.UTF-8',
-    PATH: process.env.PATH || '',
-    TEMP: temporaryDirectory,
-    TMP: temporaryDirectory,
-    NEXCODE_LOCAL_EXECUTION: '1'
-  };
-  if (process.platform === 'win32') {
-    environment.PATHEXT = process.env.PATHEXT || '.COM;.EXE;.BAT;.CMD';
-    environment.SystemRoot = process.env.SystemRoot || 'C:\\Windows';
-    environment.WINDIR = process.env.WINDIR || environment.SystemRoot;
-  }
-  return environment;
-}
-
-function terminateProcessTree(child) {
-  if (!child?.pid) return;
-  if (process.platform === 'win32') {
-    const killer = spawn('taskkill', ['/pid', String(child.pid), '/t', '/f'], {
-      stdio: 'ignore',
-      windowsHide: true
-    });
-    killer.once('error', () => child.kill('SIGKILL'));
-    return;
-  }
-  try {
-    process.kill(-child.pid, 'SIGKILL');
-  } catch {
-    child.kill('SIGKILL');
-  }
-}
-
-function runLocalProcess({ command, args, input, temporaryDirectory, timeoutMs }) {
-  const limits = getLimits();
-  return new Promise((resolve, reject) => {
-    const child = spawn(command, args, {
-      cwd: temporaryDirectory,
-      detached: process.platform !== 'win32',
-      env: getRestrictedEnvironment(temporaryDirectory),
-      stdio: ['pipe', 'pipe', 'pipe'],
-      windowsHide: true
-    });
-    let stdout = '';
-    let stderr = '';
-    let outputBytes = 0;
-    let timedOut = false;
-    let outputExceeded = false;
-    let settled = false;
-
-    function collectOutput(target, chunk) {
-      const remainingBytes = Math.max(0, limits.maxOutputBytes - outputBytes);
-      const retained = chunk.subarray(0, remainingBytes);
-      outputBytes += chunk.length;
-      if (target === 'stdout') stdout += retained.toString('utf8');
-      else stderr += retained.toString('utf8');
-      if (outputBytes > limits.maxOutputBytes && !outputExceeded) {
-        outputExceeded = true;
-        terminateProcessTree(child);
-      }
-    }
-
-    child.stdout.on('data', (chunk) => collectOutput('stdout', chunk));
-    child.stderr.on('data', (chunk) => collectOutput('stderr', chunk));
-    const timeout = setTimeout(() => {
-      timedOut = true;
-      terminateProcessTree(child);
-    }, Math.max(1, timeoutMs));
-
-    child.once('error', (error) => {
-      clearTimeout(timeout);
-      if (settled) return;
-      settled = true;
-      reject(new ExecutionServiceError(
-        error.code === 'ENOENT'
-          ? `Required runtime was not found: ${command}`
-          : `Unable to start runtime: ${command}`,
-        503,
-        'EXECUTION_UNAVAILABLE'
-      ));
-    });
-    child.once('close', (exitCode) => {
-      clearTimeout(timeout);
-      if (settled) return;
-      settled = true;
-      if (timedOut) stderr = 'Execution timed out after 10 seconds.';
-      else if (outputExceeded) stderr = 'Execution stopped because output exceeded the configured limit.';
-      resolve({
-        output: stdout,
-        error: stderr,
-        exitCode: Number.isInteger(exitCode) ? exitCode : null,
-        stopped: timedOut || outputExceeded
-      });
-    });
-
-    child.stdin.on('error', () => {});
-    child.stdin.end(input);
-  });
-}
-
-async function runLocalExecution({ plan, temporaryDirectory, input, startedAt }) {
-  const suffix = process.platform === 'win32' ? '.exe' : '';
-  const programPath = path.join(temporaryDirectory, `program${suffix}`);
-
-  if (plan.localCompile) {
-    const compileArgs = plan.localCompile.args(plan.localCompile.args.length === 1 ? programPath : temporaryDirectory);
-    const compilation = await runLocalProcess({
-      command: plan.localCompile.command,
-      args: compileArgs,
-      input: '',
-      temporaryDirectory,
-      timeoutMs: EXECUTION_TIMEOUT_MS - elapsedMilliseconds(startedAt)
-    });
-    if (compilation.exitCode !== 0 || compilation.stopped) {
-      return {
-        output: compilation.output,
-        error: compilation.error,
-        exitCode: compilation.exitCode,
-        executionTime: elapsedMilliseconds(startedAt)
-      };
-    }
-  }
-
-  const remainingTime = EXECUTION_TIMEOUT_MS - elapsedMilliseconds(startedAt);
-  if (remainingTime <= 0) {
-    return {
-      output: '',
-      error: 'Execution timed out after 10 seconds.',
-      exitCode: null,
-      executionTime: elapsedMilliseconds(startedAt)
-    };
-  }
-
-  const runConfig = plan.localRun(temporaryDirectory);
-  const result = await runLocalProcess({
-    command: runConfig.command,
-    args: runConfig.args,
-    input,
-    temporaryDirectory,
-    timeoutMs: remainingTime
-  });
-
-  return {
-    output: result.output,
-    error: result.error,
-    exitCode: result.exitCode,
-    executionTime: elapsedMilliseconds(startedAt)
-  };
 }
 
 async function executeCode(language, code, input = '') {
@@ -425,26 +254,30 @@ async function executeCode(language, code, input = '') {
     await fs.promises.writeFile(path.join(temporaryDirectory, plan.fileName), request.code, 'utf8');
     await fs.promises.writeFile(path.join(temporaryDirectory, 'input.txt'), request.input, 'utf8');
 
-    // Attempt Docker containerized execution first
-    if (isDockerMode()) {
-      try {
-        return await runDockerExecution({
-          temporaryDirectory,
-          bashScript: plan.dockerBash,
-          startedAt
-        });
-      } catch (dockerErr) {
-        console.warn('[Execution] Docker execution failed, falling back to local runner:', dockerErr.message);
-      }
+    if (!docker) {
+      throw new ExecutionServiceError(
+        'The container execution engine is unavailable',
+        500,
+        'CONTAINER_ENGINE_UNAVAILABLE',
+        elapsedMilliseconds(startedAt)
+      );
     }
 
-    // Fallback to local process execution if Docker is offline or failed
-    return await runLocalExecution({
-      plan,
-      temporaryDirectory,
-      input: request.input,
-      startedAt
-    });
+    try {
+      return await runDockerExecution({
+        temporaryDirectory,
+        bashScript: plan.dockerBash,
+        startedAt
+      });
+    } catch (dockerError) {
+      console.error('[Execution] Docker execution failed:', dockerError.message);
+      throw new ExecutionServiceError(
+        'The container execution engine is unavailable',
+        500,
+        'CONTAINER_ENGINE_UNAVAILABLE',
+        elapsedMilliseconds(startedAt)
+      );
+    }
   } catch (error) {
     if (error instanceof ExecutionServiceError) {
       error.executionTime = elapsedMilliseconds(startedAt);
@@ -469,4 +302,9 @@ async function executeCode(language, code, input = '') {
   }
 }
 
-module.exports = { EXECUTION_TIMEOUT_MS, ExecutionServiceError, executeCode };
+module.exports = {
+  EXECUTION_TIMEOUT_MS,
+  ExecutionServiceError,
+  executeCode,
+  validateRequest
+};

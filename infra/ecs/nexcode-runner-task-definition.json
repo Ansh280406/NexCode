@@ -1,0 +1,41 @@
+{
+  "family": "nexcode-runner",
+  "executionRoleArn": "arn:aws:iam::<AWS_ACCOUNT_ID>:role/nexcode-ecs-task-execution-role",
+  "networkMode": "awsvpc",
+  "requiresCompatibilities": [
+    "FARGATE"
+  ],
+  "cpu": "512",
+  "memory": "1024",
+  "runtimePlatform": {
+    "cpuArchitecture": "X86_64",
+    "operatingSystemFamily": "LINUX"
+  },
+  "containerDefinitions": [
+    {
+      "name": "nexcode-runner",
+      "image": "<AWS_ACCOUNT_ID>.dkr.ecr.<AWS_REGION>.amazonaws.com/nexcode-runner:v3",
+      "essential": true,
+      "user": "10001",
+      "readonlyRootFilesystem": false,
+      "environment": [],
+      "linuxParameters": {
+        "capabilities": {
+          "drop": [
+            "ALL"
+          ]
+        },
+        "initProcessEnabled": true
+      },
+      "logConfiguration": {
+        "logDriver": "awslogs",
+        "options": {
+          "awslogs-group": "/ecs/nexcode-runner",
+          "awslogs-region": "<AWS_REGION>",
+          "awslogs-stream-prefix": "task"
+        }
+      },
+      "stopTimeout": 15
+    }
+  ]
+}

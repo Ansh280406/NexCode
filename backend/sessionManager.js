@@ -21,9 +21,10 @@ function sanitizeSessionId(sessionId) {
   if (!sessionId || typeof sessionId !== 'string') {
     throw new Error('Invalid session ID');
   }
-  const cleanId = sessionId.replace(/[^a-zA-Z0-9_-]/g, '');
-  if (!cleanId) throw new Error('Invalid session ID');
-  return cleanId;
+  if (!/^[a-zA-Z0-9_-]+$/.test(sessionId)) {
+    throw new Error('Invalid session ID');
+  }
+  return sessionId;
 }
 
 /**
@@ -42,13 +43,54 @@ function getSessionDir(sessionId) {
 /**
  * Safely resolve a path within the session directory, preventing path traversal
  */
-function resolveSessionPath(sessionId, relativePath = '') {
-  const sessionDir = getSessionDir(sessionId);
-  const safeRelative = relativePath.replace(/^(\.\.[\/\\])+/, '');
-  const resolved = path.resolve(sessionDir, safeRelative);
-  if (!resolved.startsWith(sessionDir)) {
+function isPathInside(baseDirectory, targetPath, allowBase = false) {
+  const relative = path.relative(baseDirectory, targetPath);
+  if (relative === '') return allowBase;
+  return (
+    relative !== '..' &&
+    !relative.startsWith(`..${path.sep}`) &&
+    !path.isAbsolute(relative)
+  );
+}
+
+function getNearestExistingAncestor(targetPath) {
+  let candidate = targetPath;
+  while (!fs.existsSync(candidate)) {
+    const parent = path.dirname(candidate);
+    if (parent === candidate) return null;
+    candidate = parent;
+  }
+  return candidate;
+}
+
+function resolveSessionPath(sessionId, relativePath = '', options = {}) {
+  if (typeof relativePath !== 'string' || relativePath.includes('\0')) {
+    throw new Error('Invalid workspace path');
+  }
+
+  const pathSegments = relativePath.replace(/\\/g, '/').split('/');
+  if (pathSegments.includes('..')) {
     throw new Error('Access denied: Path traversal detected');
   }
+
+  const allowBase = options.allowBase === true;
+  const sessionDir = fs.realpathSync.native(getSessionDir(sessionId));
+  const resolved = path.resolve(sessionDir, relativePath);
+  if (!isPathInside(sessionDir, resolved, allowBase)) {
+    throw new Error('Access denied: Path traversal detected');
+  }
+
+  // Existing symlinks in the requested path must not redirect host-side file
+  // operations outside the workspace directory.
+  const existingAncestor = getNearestExistingAncestor(resolved);
+  if (!existingAncestor) {
+    throw new Error('Unable to validate workspace path');
+  }
+  const realAncestor = fs.realpathSync.native(existingAncestor);
+  if (!isPathInside(sessionDir, realAncestor, true)) {
+    throw new Error('Access denied: Workspace path escapes through a symbolic link');
+  }
+
   return resolved;
 }
 
@@ -71,7 +113,7 @@ function touchSession(sessionId) {
  */
 function getDirectoryTree(sessionId, subPath = '') {
   const baseDir = getSessionDir(sessionId);
-  const targetDir = resolveSessionPath(sessionId, subPath);
+  const targetDir = resolveSessionPath(sessionId, subPath, { allowBase: true });
 
   if (!fs.existsSync(targetDir)) return [];
 
@@ -127,6 +169,14 @@ function saveFile(sessionId, relativePath, content = '') {
   return { path: relativePath, size: Buffer.byteLength(content) };
 }
 
+function createFile(sessionId, relativePath, content = '') {
+  const filePath = resolveSessionPath(sessionId, relativePath);
+  if (fs.existsSync(filePath)) {
+    throw new Error('A file or folder already exists at this path');
+  }
+  return saveFile(sessionId, relativePath, content);
+}
+
 /**
  * Create a new folder in the session
  */
@@ -143,15 +193,60 @@ function createFolder(sessionId, relativePath) {
  * Batch upload multiple files/folders from device import
  */
 function uploadBatch(sessionId, files = []) {
+  const MAX_IMPORTED_FILES = 500;
+  const MAX_IMPORTED_BYTES = 25 * 1024 * 1024;
+  const MAX_IMPORTED_FILE_BYTES = 2 * 1024 * 1024;
+
+  if (!Array.isArray(files) || files.length > MAX_IMPORTED_FILES) {
+    throw new Error(`A folder import can contain at most ${MAX_IMPORTED_FILES} files`);
+  }
+
+  const importableFiles = files.filter(
+    (item) => item.path && typeof item.content === 'string'
+  );
+  let importedBytes = 0;
+  for (const item of importableFiles) {
+    const fileBytes = Buffer.byteLength(item.content, 'utf8');
+    if (fileBytes > MAX_IMPORTED_FILE_BYTES) {
+      throw new Error('An imported file exceeds the 2 MB file limit');
+    }
+    importedBytes += fileBytes;
+  }
+  if (importedBytes > MAX_IMPORTED_BYTES) {
+    throw new Error('Folder import exceeds the 25 MB workspace limit');
+  }
+
   touchSession(sessionId);
   const results = [];
-  for (const item of files) {
-    if (item.path && item.content !== undefined) {
-      const saved = saveFile(sessionId, item.path, item.content);
-      results.push(saved);
-    }
+  for (const item of importableFiles) {
+    results.push(saveFile(sessionId, item.path, item.content));
   }
   return results;
+}
+
+/**
+ * Rename or move a file/folder within the same session
+ */
+function renamePath(sessionId, relativePath, nextRelativePath) {
+  const sourcePath = resolveSessionPath(sessionId, relativePath);
+  const destinationPath = resolveSessionPath(sessionId, nextRelativePath);
+
+  if (!fs.existsSync(sourcePath)) {
+    throw new Error('Path not found');
+  }
+  if (fs.existsSync(destinationPath)) {
+    throw new Error('A file or folder already exists at the destination path');
+  }
+
+  const sourceStats = fs.statSync(sourcePath);
+  if (sourceStats.isDirectory() && isPathInside(sourcePath, destinationPath, true)) {
+    throw new Error('A folder cannot be moved inside itself');
+  }
+
+  fs.mkdirSync(path.dirname(destinationPath), { recursive: true });
+  fs.renameSync(sourcePath, destinationPath);
+  touchSession(sessionId);
+  return { path: relativePath, newPath: nextRelativePath };
 }
 
 /**
@@ -238,7 +333,7 @@ function cancelDisconnectGrace(sessionId) {
       console.log(`[GC] Reconnected: Disconnect grace cancelled for session: ${cleanId}`);
     }
     touchSession(cleanId);
-  } catch (e) {
+  } catch {
     // ignore
   }
 }
@@ -255,7 +350,7 @@ function startTTLReaper(onExpireCallback) {
         if (typeof onExpireCallback === 'function') {
           try {
             onExpireCallback(id);
-          } catch (e) {
+          } catch {
             // ignore
           }
         }
@@ -273,8 +368,10 @@ module.exports = {
   touchSession,
   getDirectoryTree,
   saveFile,
+  createFile,
   createFolder,
   uploadBatch,
+  renamePath,
   deletePath,
   readFile,
   destroySession,

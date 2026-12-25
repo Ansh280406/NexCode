@@ -1,7 +1,7 @@
 import { X } from 'lucide-react';
 import { useEffect } from 'react';
 
-export default function Modal({ children, onClose, title }) {
+export default function Modal({ children, onClose, title, wide = false }) {
   useEffect(() => {
     function handleKeyDown(event) {
       if (event.key === 'Escape') onClose();
@@ -13,7 +13,7 @@ export default function Modal({ children, onClose, title }) {
   return (
     <div className="modal-backdrop" role="presentation" onMouseDown={onClose}>
       <section
-        className="modal"
+        className={`modal${wide ? ' wide' : ''}`}
         role="dialog"
         aria-modal="true"
         aria-labelledby="modal-title"

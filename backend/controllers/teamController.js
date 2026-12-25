@@ -113,7 +113,13 @@ async function getMyTeams(req, res, next) {
       .sort({ updatedAt: -1 })
       .lean();
 
-    return res.status(200).json({ teams });
+    const currentUserId = req.user._id.toString();
+    return res.status(200).json({
+      teams: teams.map((team) => ({
+        ...team,
+        isOwner: team.owner.toString() === currentUserId
+      }))
+    });
   } catch (error) {
     return next(error);
   }
@@ -141,7 +147,43 @@ async function getTeamDashboard(req, res, next) {
       .sort({ timestamp: -1 })
       .lean();
 
+    team.isOwner = team.owner._id.toString() === req.user._id.toString();
+
     return res.status(200).json({ team, snapshots });
+  } catch (error) {
+    return next(error);
+  }
+}
+
+async function leaveTeam(req, res, next) {
+  try {
+    assertObjectId(req.params.teamId, 'Team ID');
+    const team = await Team.findOne({
+      _id: req.params.teamId,
+      members: req.user._id
+    }).select('_id name owner');
+
+    if (!team) {
+      throw new HttpError(404, 'TEAM_NOT_FOUND', 'Team not found');
+    }
+    if (team.owner.toString() === req.user._id.toString()) {
+      throw new HttpError(
+        409,
+        'TEAM_OWNER_CANNOT_LEAVE',
+        'The team owner cannot leave the team'
+      );
+    }
+
+    await Team.updateOne(
+      { _id: team._id },
+      { $pull: { members: req.user._id } },
+      { runValidators: true }
+    );
+
+    return res.status(200).json({
+      message: 'You left the team',
+      teamId: team._id
+    });
   } catch (error) {
     return next(error);
   }
@@ -151,5 +193,6 @@ module.exports = {
   createTeam,
   getMyTeams,
   getTeamDashboard,
-  joinTeam
+  joinTeam,
+  leaveTeam
 };

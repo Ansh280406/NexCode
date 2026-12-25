@@ -14,19 +14,14 @@ function unauthorized(res) {
   });
 }
 
-async function authenticate(req, res, next) {
-  const cookieName = process.env.AUTH_COOKIE_NAME || DEFAULT_COOKIE_NAME;
-  const token = req.cookies?.[cookieName];
-
-  if (!token) {
-    return unauthorized(res);
-  }
+async function resolveAuthenticatedUser(token) {
+  if (!token || typeof token !== 'string') return null;
 
   let payload;
   try {
     payload = verifyAccessToken(token);
   } catch {
-    return unauthorized(res);
+    return null;
   }
 
   if (
@@ -34,24 +29,31 @@ async function authenticate(req, res, next) {
     typeof payload.sub !== 'string' ||
     !mongoose.isObjectIdOrHexString(payload.sub)
   ) {
-    return unauthorized(res);
+    return null;
   }
 
+  const user = await User.findById(payload.sub)
+    .select('_id email displayName')
+    .lean();
+
+  if (!user) return null;
+
+  return {
+    _id: user._id,
+    email: user.email,
+    displayName: user.displayName
+  };
+}
+
+async function authenticate(req, res, next) {
+  const cookieName = process.env.AUTH_COOKIE_NAME || DEFAULT_COOKIE_NAME;
+  const token = req.cookies?.[cookieName];
+
   try {
-    const user = await User.findById(payload.sub)
-      .select('_id email displayName')
-      .lean();
+    const user = await resolveAuthenticatedUser(token);
+    if (!user) return unauthorized(res);
 
-    if (!user) {
-      return unauthorized(res);
-    }
-
-    req.user = {
-      _id: user._id,
-      email: user.email,
-      displayName: user.displayName
-    };
-
+    req.user = user;
     return next();
   } catch (error) {
     return next(error);
@@ -59,3 +61,4 @@ async function authenticate(req, res, next) {
 }
 
 module.exports = authenticate;
+module.exports.resolveAuthenticatedUser = resolveAuthenticatedUser;

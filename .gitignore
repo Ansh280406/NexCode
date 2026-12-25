@@ -7,9 +7,10 @@ yarn-error.log*
 pnpm-debug.log*
 lerna-debug.log*
 
-node_modules
-dist
-dist-ssr
+node_modules/
+dist/
+dist-ssr/
+build/
 *.local
 
 # Editor directories and files
@@ -23,11 +24,9 @@ dist-ssr
 *.sln
 *.sw?
 
-node_modules/
 .env
-dist/
-build/
 backend/sessions/
 workspace/
+workspace/*.exe
 *.exe
 *.out

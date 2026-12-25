@@ -6,11 +6,13 @@ const { Transform } = require('stream');
 const { pipeline } = require('stream/promises');
 
 const {
+  CopyObjectCommand,
   DeleteObjectCommand,
   GetObjectCommand,
   PutObjectCommand,
   S3Client
 } = require('@aws-sdk/client-s3');
+const { fromLoginCredentials } = require('@aws-sdk/credential-providers');
 const { ZipArchive } = require('archiver');
 const unzipper = require('unzipper');
 
@@ -68,7 +70,26 @@ function getS3Client() {
   }
 
   if (!s3Client) {
-    s3Client = new S3Client({ region: process.env.AWS_REGION });
+    const options = { region: process.env.AWS_REGION };
+    const executionProfile = process.env.AWS_EXECUTION_PROFILE?.trim();
+    const hasStaticCredentials = Boolean(
+      process.env.AWS_ACCESS_KEY_ID && process.env.AWS_SECRET_ACCESS_KEY
+    );
+    if (executionProfile && !hasStaticCredentials) {
+      const userDirectory = process.env.USERPROFILE || os.homedir();
+      const awsDirectory = path.join(userDirectory, '.aws');
+      process.env.AWS_LOGIN_CACHE_DIRECTORY ||= path.join(
+        awsDirectory,
+        'login',
+        'cache'
+      );
+      options.credentials = fromLoginCredentials({
+        profile: executionProfile,
+        clientConfig: { region: process.env.AWS_REGION },
+        configFilepath: path.join(awsDirectory, 'config')
+      });
+    }
+    s3Client = new S3Client(options);
   }
 
   return s3Client;
@@ -160,12 +181,6 @@ async function collectWorkspaceEntries(rootDirectory) {
 
   await walk(rootDirectory);
   return { entries, fileCount };
-}
-
-async function calculateChecksum(filePath) {
-  const hash = crypto.createHash('sha256');
-  await pipeline(fs.createReadStream(filePath), hash);
-  return hash.digest('hex');
 }
 
 async function calculateWorkspaceContentHash(folderPath) {
@@ -295,6 +310,18 @@ async function deleteArchive(s3Key) {
   await getS3Client().send(
     new DeleteObjectCommand({ Bucket: getBucketName(), Key: s3Key })
   );
+}
+
+async function copyArchive(sourceKey, destinationKey) {
+  assertSafeS3Key(sourceKey);
+  assertSafeS3Key(destinationKey);
+  const bucket = getBucketName();
+  await getS3Client().send(new CopyObjectCommand({
+    Bucket: bucket,
+    CopySource: `${bucket}/${sourceKey}`,
+    Key: destinationKey,
+    ServerSideEncryption: 'AES256'
+  }));
 }
 
 function normalizeArchivePath(entryPath) {
@@ -537,6 +564,7 @@ async function getArchiveObject(s3Key) {
 module.exports = {
   S3ArchiveError,
   calculateWorkspaceContentHash,
+  copyArchive,
   deleteArchive,
   getArchiveObject,
   getArchiveTree,

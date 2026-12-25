@@ -94,7 +94,10 @@ async function main() {
   });
 
   await runStep(2, 'Save and read a personal S3 snapshot', async () => {
-    const session = await request('/api/workspace/sessions', { method: 'POST' });
+    const session = await request('/api/workspace/sessions', {
+      method: 'POST',
+      body: { name: 'Verification Workspace' }
+    });
     const sessionId = session.body?.sessionId;
     if (!sessionId) throw new Error('Workspace session ID was not returned');
 

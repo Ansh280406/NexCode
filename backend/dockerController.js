@@ -1,7 +1,6 @@
 const Docker = require('dockerode');
 const os = require('os');
 const path = require('path');
-const pty = require('node-pty');
 
 // Connect to Docker Engine
 let docker = null;
@@ -21,20 +20,18 @@ const DOCKERFILE_DIR = path.join(__dirname, '..');
 let isDockerAvailable = false;
 const activeSessionContainers = new Map();
 
-function isLocalExecutionMode() {
-  return process.env.EXECUTION_MODE === 'local' || process.env.SKIP_DOCKER === '1';
+class SandboxUnavailableError extends Error {
+  constructor() {
+    super('The Docker sandbox is unavailable');
+    this.name = 'SandboxUnavailableError';
+    this.code = 'SANDBOX_UNAVAILABLE';
+  }
 }
 
 /**
  * Initialize Docker connectivity and ensure nexcode-env image is built
  */
 async function initDocker() {
-  if (isLocalExecutionMode()) {
-    isDockerAvailable = false;
-    console.log('[Docker] Skipped. Local compiler execution mode is active.');
-    return false;
-  }
-
   if (!docker) {
     isDockerAvailable = false;
     return false;
@@ -42,7 +39,6 @@ async function initDocker() {
 
   try {
     await docker.ping();
-    isDockerAvailable = true;
     console.log('[Docker] Docker Daemon is ONLINE and responsive.');
 
     // Check if nexcode-env image exists
@@ -69,168 +65,108 @@ async function initDocker() {
         });
         console.log(`[Docker] Successfully built '${IMAGE_NAME}' sandbox image.`);
       } catch (buildErr) {
-        console.warn(`[Docker] Auto-build failed, will fallback if needed:`, buildErr.message);
+        throw new Error(`Unable to build '${IMAGE_NAME}': ${buildErr.message}`);
       }
     }
+    isDockerAvailable = true;
     return true;
   } catch (err) {
     isDockerAvailable = false;
-    console.warn('[Docker] Docker Daemon is OFFLINE or unreachable. Fallback PTY active.');
+    console.warn(`[Docker] Sandbox unavailable: ${err.message}`);
     return false;
   }
 }
 
 /**
- * Spawn an interactive terminal session inside nexcode-env container or fallback PTY
+ * Spawn an interactive terminal session inside the nexcode-env container.
  */
 async function spawnContainerTerminal(sessionId, socket, sessionDir) {
-  // Try Docker container first if daemon is available and local execution was not requested.
-  if (!isLocalExecutionMode() && isDockerAvailable && docker) {
-    try {
-      // Normalize path for Docker volume mounting
-      let mountPath = sessionDir;
-      if (os.platform() === 'win32') {
-        // e.g. C:\Users\... -> /c/Users/... or standard Windows bind
-        mountPath = sessionDir.replace(/\\/g, '/');
-      }
-
-      const container = await docker.createContainer({
-        Image: IMAGE_NAME,
-        Cmd: ['/bin/bash'],
-        Tty: true,
-        OpenStdin: true,
-        StdinOnce: false,
-        AttachStdin: true,
-        AttachStdout: true,
-        AttachStderr: true,
-        WorkingDir: '/workspace',
-        HostConfig: {
-          Binds: [`${mountPath}:/workspace`],
-          Memory: 268435456, // 256 MB RAM limit
-          NanoCpus: 1000000000, // 1.0 CPU limit
-          AutoRemove: true
-        }
-      });
-
-      // Track active container for this session
-      activeSessionContainers.set(sessionId, container);
-
-      // Attach stream
-      const stream = await container.attach({
-        stream: true,
-        stdin: true,
-        stdout: true,
-        stderr: true,
-        hijack: true
-      });
-
-      // Start container
-      await container.start();
-      console.log(`[Docker] Container ${container.id.substring(0, 12)} spawned for session ${sessionId}`);
-
-      // Pipe container output -> socket
-      stream.on('data', (chunk) => {
-        socket.emit('terminal-output', chunk.toString('utf-8'));
-      });
-
-      stream.on('end', () => {
-        socket.emit('terminal-output', '\r\n[Sandbox Container Session Ended]\r\n');
-      });
-
-      // Pipe socket input -> container
-      const onInput = (data) => {
-        try {
-          stream.write(data);
-        } catch (e) {
-          // ignore
-        }
-      };
-      socket.on('terminal-input', onInput);
-
-      // Handle resize
-      const onResize = ({ cols, rows }) => {
-        try {
-          container.resize({ w: cols, h: rows }).catch(() => {});
-        } catch (e) {
-          // ignore
-        }
-      };
-      socket.on('terminal-resize', onResize);
-
-      // Handle direct command run
-      const onRunCommand = (cmd) => {
-        try {
-          stream.write(cmd + '\n');
-        } catch (e) {
-          // ignore
-        }
-      };
-      socket.on('run-command', onRunCommand);
-
-      // Cleanup on disconnect
-      socket.on('disconnect', async () => {
-        socket.off('terminal-input', onInput);
-        socket.off('terminal-resize', onResize);
-        socket.off('run-command', onRunCommand);
-
-        try {
-          console.log(`[Docker] Stopping container for session ${sessionId}`);
-          await container.stop({ t: 1 }).catch(() => {});
-        } catch (e) {
-          // ignore
-        }
-        activeSessionContainers.delete(sessionId);
-      });
-
-      return { type: 'docker', containerId: container.id };
-    } catch (dockerErr) {
-      console.warn(`[Docker] Failed to spawn container (${dockerErr.message}), falling back to local PTY.`);
-    }
+  if (!isDockerAvailable || !docker) {
+    throw new SandboxUnavailableError();
   }
 
-  // --- Fallback: Scoped Node-PTY Process ---
-  const shell = os.platform() === 'win32' ? 'powershell.exe' : 'bash';
-  const ptyProcess = pty.spawn(shell, [], {
-    name: 'xterm-256color',
-    cols: 80,
-    rows: 24,
-    cwd: sessionDir,
-    env: process.env
-  });
+  let container;
+  try {
+    const mountPath = os.platform() === 'win32'
+      ? sessionDir.replace(/\\/g, '/')
+      : sessionDir;
 
-  console.log(`[PTY] Local PTY spawned for session ${sessionId} in ${sessionDir}`);
+    container = await docker.createContainer({
+      Image: IMAGE_NAME,
+      Cmd: ['/bin/bash'],
+      Tty: true,
+      OpenStdin: true,
+      StdinOnce: false,
+      AttachStdin: true,
+      AttachStdout: true,
+      AttachStderr: true,
+      WorkingDir: '/workspace',
+      HostConfig: {
+        Binds: [`${mountPath}:/workspace`],
+        Memory: 268435456,
+        MemorySwap: 268435456,
+        NanoCpus: 1000000000,
+        NetworkMode: 'none',
+        PidsLimit: 128,
+        CapDrop: ['ALL'],
+        SecurityOpt: ['no-new-privileges:true'],
+        AutoRemove: true
+      }
+    });
+    activeSessionContainers.set(sessionId, container);
 
-  ptyProcess.onData((data) => {
-    socket.emit('terminal-output', data);
-  });
+    const stream = await container.attach({
+      stream: true,
+      stdin: true,
+      stdout: true,
+      stderr: true,
+      hijack: true
+    });
 
-  const onInput = (data) => {
-    ptyProcess.write(data);
-  };
-  socket.on('terminal-input', onInput);
+    await container.start();
+    console.log(`[Docker] Container ${container.id.substring(0, 12)} spawned for session ${sessionId}`);
 
-  const onResize = ({ cols, rows }) => {
+    stream.on('data', (chunk) => {
+      socket.emit('terminal-output', chunk.toString('utf-8'));
+    });
+    stream.on('end', () => {
+      socket.emit('terminal-output', '\r\n[Sandbox Container Session Ended]\r\n');
+    });
+
+    const onInput = (data) => {
+      if (typeof data === 'string' || Buffer.isBuffer(data)) stream.write(data);
+    };
+    const onResize = ({ cols, rows } = {}) => {
+      if (Number.isInteger(cols) && Number.isInteger(rows)) {
+        container.resize({ w: cols, h: rows }).catch(() => {});
+      }
+    };
+    const onRunCommand = (command) => {
+      if (typeof command === 'string') stream.write(`${command}\n`);
+    };
+
+    socket.on('terminal-input', onInput);
+    socket.on('terminal-resize', onResize);
+    socket.on('run-command', onRunCommand);
+    socket.on('disconnect', async () => {
+      socket.off('terminal-input', onInput);
+      socket.off('terminal-resize', onResize);
+      socket.off('run-command', onRunCommand);
+      await container.stop({ t: 1 }).catch(() => {});
+      activeSessionContainers.delete(sessionId);
+    });
+
+    return { type: 'docker', containerId: container.id };
+  } catch (error) {
+    activeSessionContainers.delete(sessionId);
     try {
-      ptyProcess.resize(cols, rows);
-    } catch (e) {}
-  };
-  socket.on('terminal-resize', onResize);
-
-  const onRunCommand = (cmd) => {
-    ptyProcess.write(cmd + '\r');
-  };
-  socket.on('run-command', onRunCommand);
-
-  socket.on('disconnect', () => {
-    socket.off('terminal-input', onInput);
-    socket.off('terminal-resize', onResize);
-    socket.off('run-command', onRunCommand);
-    try {
-      ptyProcess.kill();
-    } catch (e) {}
-  });
-
-  return { type: 'pty', pid: ptyProcess.pid };
+      if (container) await container.remove({ force: true });
+    } catch {
+      // Best-effort cleanup; AutoRemove may already have removed it.
+    }
+    console.error(`[Docker] Failed to start sandbox for session ${sessionId}:`, error.message);
+    throw new SandboxUnavailableError();
+  }
 }
 
 /**
@@ -243,8 +179,8 @@ async function cleanupSessionContainers(sessionId) {
       await container.stop({ t: 1 }).catch(() => {});
       await container.remove({ force: true }).catch(() => {});
       console.log(`[Docker] Cleaned up container for session: ${sessionId}`);
-    } catch (err) {
-      // ignore
+    } catch {
+      // Best-effort cleanup; the container may already be gone.
     }
     activeSessionContainers.delete(sessionId);
   }
@@ -256,7 +192,7 @@ async function cleanupSessionContainers(sessionId) {
 function getDockerStatus() {
   return {
     isDockerAvailable,
-    executionMode: isLocalExecutionMode() ? 'local' : 'docker',
+    executionMode: 'docker',
     imageName: IMAGE_NAME,
     cpuLimit: '1.0 vCPU',
     memoryLimit: '256 MB',
@@ -265,6 +201,7 @@ function getDockerStatus() {
 }
 
 module.exports = {
+  SandboxUnavailableError,
   initDocker,
   spawnContainerTerminal,
   cleanupSessionContainers,

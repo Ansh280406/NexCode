@@ -4,6 +4,7 @@ import {
   Clock3,
   Copy,
   FileArchive,
+  LogOut,
   RefreshCw,
   UsersRound
 } from 'lucide-react';
@@ -12,6 +13,7 @@ import { useNavigate, useParams } from 'react-router-dom';
 
 import api, { getApiError } from '../api/client';
 import AppShell from '../components/AppShell';
+import Modal from '../components/Modal';
 import { formatBytes, formatDate, getInitials } from '../utils/formatters';
 
 export default function TeamDashboard() {
@@ -21,6 +23,9 @@ export default function TeamDashboard() {
   const [error, setError] = useState('');
   const [isLoading, setIsLoading] = useState(true);
   const [copied, setCopied] = useState(false);
+  const [showLeaveConfirmation, setShowLeaveConfirmation] = useState(false);
+  const [isLeaving, setIsLeaving] = useState(false);
+  const [leaveError, setLeaveError] = useState('');
 
   const loadTeam = useCallback(async () => {
     setError('');
@@ -47,6 +52,19 @@ export default function TeamDashboard() {
     window.setTimeout(() => setCopied(false), 1600);
   }
 
+  async function handleLeaveTeam(event) {
+    event.preventDefault();
+    setLeaveError('');
+    setIsLeaving(true);
+    try {
+      await api.delete(`/teams/${id}/members/me`);
+      navigate('/dashboard', { replace: true });
+    } catch (requestError) {
+      setLeaveError(getApiError(requestError, 'Unable to leave team'));
+      setIsLeaving(false);
+    }
+  }
+
   return (
     <AppShell>
       <div className="dashboard-page">
@@ -70,11 +88,25 @@ export default function TeamDashboard() {
                 <span className="eyebrow">TEAM WORKSPACE</span>
                 <h1>{data.team.name}</h1>
               </div>
-              <button className="team-code" type="button" onClick={copyTeamCode}>
-                <span>TEAM CODE</span>
-                <strong>{data.team.teamCode}</strong>
-                {copied ? <Check size={17} /> : <Copy size={17} />}
-              </button>
+              <div className="team-heading-actions">
+                {!data.team.isOwner && (
+                  <button
+                    className="button secondary"
+                    type="button"
+                    onClick={() => {
+                      setLeaveError('');
+                      setShowLeaveConfirmation(true);
+                    }}
+                  >
+                    <LogOut size={16} /> Leave team
+                  </button>
+                )}
+                <button className="team-code" type="button" onClick={copyTeamCode}>
+                  <span>TEAM CODE</span>
+                  <strong>{data.team.teamCode}</strong>
+                  {copied ? <Check size={17} /> : <Copy size={17} />}
+                </button>
+              </div>
             </header>
 
             <section className="dashboard-section members-section">
@@ -134,6 +166,23 @@ export default function TeamDashboard() {
           </>
         )}
       </div>
+
+      {showLeaveConfirmation && data && (
+        <Modal title="Leave team" onClose={() => setShowLeaveConfirmation(false)}>
+          <form className="modal-form" onSubmit={handleLeaveTeam}>
+            {leaveError && <div className="form-error" role="alert">{leaveError}</div>}
+            <p className="modal-copy">
+              Leave <strong>{data.team.name}</strong>? You will lose access to its shared workspaces.
+            </p>
+            <div className="modal-actions">
+              <button className="button ghost" type="button" onClick={() => setShowLeaveConfirmation(false)}>Cancel</button>
+              <button className="button danger-button" disabled={isLeaving}>
+                {isLeaving ? <span className="spinner small" /> : 'Leave team'}
+              </button>
+            </div>
+          </form>
+        </Modal>
+      )}
     </AppShell>
   );
 }

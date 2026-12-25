@@ -10,13 +10,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     g++ \
     default-jdk-headless \
     python3 \
-    curl \
-    ca-certificates \
     && rm -rf /var/lib/apt/lists/*
-
-# Install Node.js for JavaScript support
-RUN curl -fsSL https://deb.nodesource.com/setup_20.x | bash - \
-    && apt-get install -y nodejs
 
 # Create a designated workspace folder inside the container
 WORKDIR /workspace
